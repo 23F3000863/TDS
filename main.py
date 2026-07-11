@@ -447,18 +447,27 @@ async def answer_audio(request: Request):
         f"TRANSCRIPT:\n{transcript}"
     )
     columns, data_rows, req_stats, num_rows, explicit_stats = [], [], [], None, {}
-    try:
-        # Use gpt-4o (the strongest model) for precise translation and schema extraction
-        raw_llm = await chat([{"role": "user", "content": prompt}], model="gpt-4o", max_tokens=1500)
-        last_debug_info["raw_llm"] = raw_llm
-        ext = parse_json(raw_llm)
-        columns = ext.get("columns", []) or []
-        data_rows = ext.get("data_rows", []) or []
-        req_stats = ext.get("requested_stats", [])
-        num_rows = ext.get("num_rows")
-        explicit_stats = ext.get("explicit_stats", {})
-    except Exception:
-        pass
+try:
+    # Use gpt-4o (the strongest model) for precise translation and schema extraction
+    raw_llm = await chat(
+        [{"role": "user", "content": prompt}],
+        model="gpt-4o",
+        max_tokens=1500
+    )
+    last_debug_info["raw_llm"] = raw_llm
+
+    ext = parse_json(raw_llm)
+
+    columns = ext.get("columns", []) or []
+    columns = [c.replace(" ", "") for c in columns]
+
+    data_rows = ext.get("data_rows", []) or []
+    req_stats = ext.get("requested_stats", [])
+    num_rows = ext.get("num_rows")
+    explicit_stats = ext.get("explicit_stats", {})
+
+except Exception:
+    pass
 
     # Deterministic safety net for allowed_values (categorical 'one-of' sets). The
     # model frequently drops these entirely (empty explicit_stats/requested_stats),
