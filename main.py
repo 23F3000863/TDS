@@ -446,7 +446,8 @@ async def answer_audio(request: Request):
         "NEVER leave 'columns' empty if a constraint is mentioned.\n\n"
         f"TRANSCRIPT:\n{transcript}"
     )
-    columns, data_rows, req_stats, num_rows, explicit_stats = [], [], [], None, {}
+columns, data_rows, req_stats, num_rows, explicit_stats = [], [], [], None, {}
+
 try:
     # Use gpt-4o (the strongest model) for precise translation and schema extraction
     raw_llm = await chat(
@@ -458,13 +459,57 @@ try:
 
     ext = parse_json(raw_llm)
 
+    # -------------------------
+    # Extract response
+    # -------------------------
     columns = ext.get("columns", []) or []
-    columns = [c.replace(" ", "") for c in columns]
-
     data_rows = ext.get("data_rows", []) or []
     req_stats = ext.get("requested_stats", [])
     num_rows = ext.get("num_rows")
     explicit_stats = ext.get("explicit_stats", {})
+
+    # -------------------------
+    # Normalize column names
+    # "점수 1" -> "점수1"
+    # -------------------------
+    def normalize(name):
+        if isinstance(name, str):
+            return re.sub(r"\s+", "", name)
+        return name
+
+    columns = [normalize(c) for c in columns]
+
+    # -------------------------
+    # Normalize keys inside explicit_stats
+    # mean, median, min, max, range,
+    # value_range, allowed_values, etc.
+    # -------------------------
+    fixed_stats = {}
+
+    for stat_name, stat_value in explicit_stats.items():
+
+        if stat_name == "correlation" and isinstance(stat_value, list):
+            new_corr = []
+            for item in stat_value:
+                if isinstance(item, dict):
+                    item = item.copy()
+                    if "x" in item:
+                        item["x"] = normalize(item["x"])
+                    if "y" in item:
+                        item["y"] = normalize(item["y"])
+                new_corr.append(item)
+            fixed_stats[stat_name] = new_corr
+
+        elif isinstance(stat_value, dict):
+            fixed_stats[stat_name] = {
+                normalize(k): v
+                for k, v in stat_value.items()
+            }
+
+        else:
+            fixed_stats[stat_name] = stat_value
+
+    explicit_stats = fixed_stats
 
 except Exception:
     pass
