@@ -308,6 +308,23 @@ def _find_audio_b64(body):
                     audio_id = v
     return audio_id, audio_b64
 
+# --- column-name normalization -------------------------------------------------
+# The transcription LLM renders numbered Korean columns with a space, the way
+# they're spoken ("점수 1", "항목 2"), but the grader's expected keys are the
+# compact written form ("점수1", "항목2"). Collapse ONLY the space directly
+# before a trailing digit run, so genuine multi-word names like "총 점수" are
+# left untouched. Applied everywhere a column name becomes a JSON key: columns,
+# every stat dict's keys, correlation x/y, and allowed_values keys.
+def _norm_col(name):
+    if not isinstance(name, str):
+        return name
+    s = name.strip()
+    s = re.sub(r"\s+(?=\d+$)", "", s)
+    return s
+
+def _norm_stats_dict(d):
+    return {_norm_col(k): v for k, v in d.items()} if isinstance(d, dict) else d
+
 @app.post("/answer-audio")
 async def answer_audio(request: Request):
     """
@@ -446,73 +463,33 @@ async def answer_audio(request: Request):
         "NEVER leave 'columns' empty if a constraint is mentioned.\n\n"
         f"TRANSCRIPT:\n{transcript}"
     )
-columns, data_rows, req_stats, num_rows, explicit_stats = [], [], [], None, {}
+    columns, data_rows, req_stats, num_rows, explicit_stats = [], [], [], None, {}
+    try:
+        # Use gpt-4o (the strongest model) for precise translation and schema extraction
+        raw_llm = await chat([{"role": "user", "content": prompt}], model="gpt-4o", max_tokens=1500)
+        last_debug_info["raw_llm"] = raw_llm
+        ext = parse_json(raw_llm)
+        columns = ext.get("columns", []) or []
+        data_rows = ext.get("data_rows", []) or []
+        req_stats = ext.get("requested_stats", [])
+        num_rows = ext.get("num_rows")
+        explicit_stats = ext.get("explicit_stats", {})
+    except Exception:
+        pass
 
-try:
-    # Use gpt-4o (the strongest model) for precise translation and schema extraction
-    raw_llm = await chat(
-        [{"role": "user", "content": prompt}],
-        model="gpt-4o",
-        max_tokens=1500
-    )
-    last_debug_info["raw_llm"] = raw_llm
-
-    ext = parse_json(raw_llm)
-
-    # -------------------------
-    # Extract response
-    # -------------------------
-    columns = ext.get("columns", []) or []
-    data_rows = ext.get("data_rows", []) or []
-    req_stats = ext.get("requested_stats", [])
-    num_rows = ext.get("num_rows")
-    explicit_stats = ext.get("explicit_stats", {})
-
-    # -------------------------
-    # Normalize column names
-    # "점수 1" -> "점수1"
-    # -------------------------
-    def normalize(name):
-        if isinstance(name, str):
-            return re.sub(r"\s+", "", name)
-        return name
-
-    columns = [normalize(c) for c in columns]
-
-    # -------------------------
-    # Normalize keys inside explicit_stats
-    # mean, median, min, max, range,
-    # value_range, allowed_values, etc.
-    # -------------------------
-    fixed_stats = {}
-
-    for stat_name, stat_value in explicit_stats.items():
-
-        if stat_name == "correlation" and isinstance(stat_value, list):
-            new_corr = []
-            for item in stat_value:
-                if isinstance(item, dict):
-                    item = item.copy()
-                    if "x" in item:
-                        item["x"] = normalize(item["x"])
-                    if "y" in item:
-                        item["y"] = normalize(item["y"])
-                new_corr.append(item)
-            fixed_stats[stat_name] = new_corr
-
-        elif isinstance(stat_value, dict):
-            fixed_stats[stat_name] = {
-                normalize(k): v
-                for k, v in stat_value.items()
-            }
-
-        else:
-            fixed_stats[stat_name] = stat_value
-
-    explicit_stats = fixed_stats
-
-except Exception:
-    pass
+    # --- normalize column names EVERYWHERE they appear as keys, right after
+    # extraction, so `columns`, every stat dict, and correlation x/y all agree
+    # on the same compact form (e.g. "점수 1" -> "점수1"). ---
+    columns = [_norm_col(c) for c in columns]
+    if isinstance(explicit_stats, dict):
+        for _k, _v in list(explicit_stats.items()):
+            if _k == "correlation" and isinstance(_v, list):
+                for _item in _v:
+                    if isinstance(_item, dict):
+                        _item["x"] = _norm_col(_item.get("x"))
+                        _item["y"] = _norm_col(_item.get("y"))
+            else:
+                explicit_stats[_k] = _norm_stats_dict(_v)
 
     # Deterministic safety net for allowed_values (categorical 'one-of' sets). The
     # model frequently drops these entirely (empty explicit_stats/requested_stats),
@@ -523,13 +500,13 @@ except Exception:
             return found
         # '<col>는/은/이/가 <v1>, <v2>, ... 중 하나/에서' (col is one of ...)
         for m in re.finditer(r"([가-힣A-Za-z0-9_]+?)(?:는|은|이|가)\s+([^.。\n]+?)\s*중\s*(?:하나|에서)", tr):
-            col = m.group(1).strip()
+            col = _norm_col(m.group(1).strip())
             vals = [v.strip() for v in re.split(r"[,、/]|또는|혹은", m.group(2)) if v.strip()]
             if col and len(vals) >= 2:
                 found[col] = vals
         # '<col> 허용값(은/는) A, B, C(입니다)'
         for m in re.finditer(r"([가-힣A-Za-z0-9_]+?)(?:의|는|은)?\s*허용(?:값|된\s*값)[은는]?\s*[:：]?\s*([^.。\n]+)", tr):
-            col = m.group(1).strip()
+            col = _norm_col(m.group(1).strip())
             rawv = re.sub(r"(입니다|이다)\s*$", "", m.group(2).strip())
             vals = [v.strip() for v in re.split(r"[,、/]|또는|혹은", rawv) if v.strip()]
             if col and vals:
@@ -620,7 +597,7 @@ except Exception:
         # model collapsed it to {x: y} and dropped the type -> rebuild, infer sign from audio
         for x, y in raw_corr.items():
             if isinstance(y, str) and y:
-                corr_list.append({"x": x, "y": y, "type": _corr_type(transcript)})
+                corr_list.append({"x": x, "y": _norm_col(y), "type": _corr_type(transcript)})
     if not corr_list and cols_vals and len(columns) > 1 and all(cols_vals) and "correlation" in req_stats:
         # Data present but no explicit statement: derive sign of Pearson r per column pair.
         import math
